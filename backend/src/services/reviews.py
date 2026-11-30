@@ -1,5 +1,5 @@
 from src.database import pool
-from src.enums import RunState, Verdict
+from src.enums import GovernanceState, RunState, Verdict
 from src.errors import Problem
 from src.models import audit, reviews, runs
 
@@ -24,6 +24,11 @@ def decide(run_id, actor_id, data):
             raise Problem(409, "review_finalized", "This run already has a final review.")
         if run["state"] != RunState.SUCCEEDED:
             raise Problem(409, "run_not_complete", "Review requires a successful run.")
+        if run["governance_state"] == GovernanceState.HELD:
+            raise Problem(409, "run_held_pending_retrain",
+                          "A newer identity correction was posted. Review the retrained run instead.")
+        if run["governance_state"] == GovernanceState.SUPERSEDED:
+            raise Problem(409, "version_superseded", "This signed-off version is frozen and superseded.")
         if data.verdict == Verdict.APPROVE and not run["report"]["handoff"]["eligible"]:
             raise Problem(409, "gate_not_met", "The reported value did not meet the handoff rule.")
         review = reviews.create(conn, run_id, actor_id, data)

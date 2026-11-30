@@ -13,12 +13,13 @@ curl --fail http://127.0.0.1:18237/api/workflow
 
 直接访问 API 使用端口 19237，通过网关使用 18237，PostgreSQL 映射至 17737。所有对外端口绑定到回环地址。`/openapi.json` 提供请求与响应结构。Redis、PostgreSQL、API、后台作业和 Nginx 网关各自带健康检查。
 
-首次启动会按 `SEED_DEMO=true` 准备 `headset-rack-w24.csv` 的合成观测及三种角色。可在容器里执行 `docker compose exec -T backend python -m scripts.seed_demo` 重跑装载。密码 `Local-headset-2026!` 仅供本地演示。非演示部署应设置独立的 `JWT_SECRET` 和 `POSTGRES_PASSWORD`，禁用 `SEED_DEMO`，并按部署环境配置 TLS。手工清理使用 `docker compose down`。只有明确要清除本地数据时才加 `-v`。
+首次启动会按 `SEED_DEMO=true` 准备 `headset-rack-w24.csv` 的合成观测及四种角色（analyst、reviewer、keeper、reader）。可在容器里执行 `docker compose exec -T backend python -m scripts.seed_demo` 重跑装载。密码 `Local-headset-2026!` 仅供本地演示。非演示部署应设置独立的 `JWT_SECRET` 和 `POSTGRES_PASSWORD`，禁用 `SEED_DEMO`，并按部署环境配置 TLS。手工清理使用 `docker compose down`。只有明确要清除本地数据时才加 `-v`。
 
 | 用户 | 角色权限 |
 |---|---|
-| analyst | 导入观测、提交计算、浏览并下载已发布产物 |
+| analyst | 导入观测、提交计算、登记身份更正、浏览并下载已发布产物 |
 | reviewer | 审核门槛、记录最终结论、读取审计、下载已发布产物 |
+| keeper | 库房签收维修预测，回读签收版本的冻结误差 |
 | reader | 查看观测、运行摘要和已发布产物 |
 
 ## 按班次交接
@@ -29,7 +30,18 @@ curl --fail http://127.0.0.1:18237/api/workflow
 4. 运行从 `queued` 进入 `running`，最终保存 `succeeded` 或 `failed`。使用 `GET /api/runs/{id}` 获取结果。通过 `GET /api/runs/{id}/triage` 分页取得待复核项。
 5. 审核员检查 带暴露量的泊松回归 指标 `rate_error`。门槛为 ≤ 0.07，低质量输出只能拒绝。
 6. 审核员向 `PUT /api/runs/{id}/review` 写入 `approve` 或 `reject` 及说明。
-7. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。
+7. 库房 keeper 在 `PUT /api/runs/{id}/signoff` 签收。只有最新身份序号、治理状态为 `current` 且通过门槛的运行可签收；签收不可变。
+8. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。已签收后被更新版本取代的运行，其发布清单标记 `frozen=true`，库房仍照原预测交班并回读原误差。
+
+## 晚到记录与身份更正
+
+同一台物理讲解器即使换过编号，其出现过的全部班次也必须整体进入训练折或留出折，否则同一设备会同时出现在训练集和留出集（串样/数据泄漏）。留出切分按身份并查集的物理设备分组，而不是按行取模。
+
+- 分析员通过 `POST /api/headset-shifts/{id}/corrections` 登记新旧编号对（`aliases` 中的 `old_id`/`new_id`）和说明。更正按严格递增的 `seq` 入账，`GET .../corrections` 回读台账。
+- 入账时若旧预测因身份合并而串样，台账响应给出 `leakage_detected` 与 `leaked_edges`；未签收且已完成的运行置 `governance_state=held` 并自动排队一笔最新序号的重训，已签收运行置 `superseded` 冻结保留。
+- 被暂停的运行不能审核或签收；必须等最新更正上的重训通过原 `rate_error ≤ 0.07` 门槛。签收前若又有更正入账，序号再次落后，即使上一笔重算已通过也不得放行。
+- 更正与签收并发时，两类事务都先锁同一数据集行，按入账顺序串行处理。
+- `GET /api/headset-shifts/{id}/governance` 汇总更正序号、各运行治理状态、冻结误差与当前可签收的运行。
 
 登录请求样例
 
@@ -53,14 +65,15 @@ curl --fail http://127.0.0.1:18237/api/auth/login \
 | `loan_hours` | 1–2000 |
 | `repairs` | 0–100 |
 
-调优字段为 `regularization`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。
+调优字段为 `regularization`。可查阅 `backend/src/domain/algorithm.py` 中的拟合、指标和导出字段。`fixture.py` 固定模拟数据随机种子，作业保存输入哈希及算法参数。演示数据用于验证代码和交接流程，门槛为该模拟团队的验收设置。`backend/src/domain/identity.py` 实现物理设备并查集与分组留出，`backend/src/domain/governance.py` 实现更正入账、暂停/冻结与签收门槛的纯规则，`backend/tests/` 以无数据库的方式覆盖这些规则。
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
+- `backend/src/domain/` 定义观测、算法、复核门槛、设备身份并查集、更正治理状态机和样本。
 - `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
-- `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/migrations/` 保存数据库约束。角色、作业状态、治理状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/tests/` 以不依赖数据库的纯函数测试覆盖身份对齐、分组留出、更正与签收状态机及完整生命周期。
 
 本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 

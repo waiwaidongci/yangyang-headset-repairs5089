@@ -1,18 +1,20 @@
 from src.cache import wake_worker
 from src.database import pool
 from src.errors import Problem
-from src.models import audit, datasets, runs
+from src.models import audit, corrections, datasets, runs
 
 
 def submit(data, actor_id, key):
     with pool.connection() as conn:
         if datasets.retrieve(conn, data.dataset_id) is None:
             raise Problem(404, "dataset_missing", "Observation batch was not found.")
-        run, created = runs.enqueue(conn, data, actor_id, key)
+        latest_seq = corrections.latest_seq(conn, data.dataset_id)
+        run, created = runs.enqueue(conn, data, actor_id, key, identity_seq=latest_seq)
         if run["dataset_id"] != data.dataset_id or run["parameters"] != data.parameters.model_dump():
             raise Problem(409, "request_key_conflict", "Use a different idempotency key for this run.")
         if created:
-            audit.record(conn, actor_id, "run.queued", run["id"], {"dataset_id": str(data.dataset_id)})
+            audit.record(conn, actor_id, "run.queued", run["id"],
+                         {"dataset_id": str(data.dataset_id), "identity_seq": latest_seq})
     if created:
         wake_worker()
     return run

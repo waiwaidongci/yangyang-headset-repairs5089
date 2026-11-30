@@ -3,15 +3,17 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 
-SUMMARY = "id, dataset_id, parameters, state, attempts, created_at, finished_at, failure"
+SUMMARY = ("id, dataset_id, parameters, state, attempts, created_at, finished_at, failure, "
+           "identity_seq, supersedes_run_id, governance_state")
 
 
-def enqueue(conn, data, actor, key):
+def enqueue(conn, data, actor, key, identity_seq=0, supersedes_run_id=None):
     params = Jsonb(data.parameters.model_dump())
     created = conn.execute(
-        f"""INSERT INTO runs(id,dataset_id,parameters,created_by,request_key)
-        VALUES (%s,%s,%s,%s,%s) ON CONFLICT(created_by,request_key) DO NOTHING RETURNING {SUMMARY}""",
-        (uuid4(), data.dataset_id, params, actor, key),
+        f"""INSERT INTO runs(id,dataset_id,parameters,created_by,request_key,identity_seq,supersedes_run_id)
+        VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(created_by,request_key) DO NOTHING
+        RETURNING {SUMMARY}""",
+        (uuid4(), data.dataset_id, params, actor, key, identity_seq, supersedes_run_id),
     ).fetchone()
     if created:
         return created, True
@@ -19,6 +21,15 @@ def enqueue(conn, data, actor, key):
         f"SELECT {SUMMARY} FROM runs WHERE created_by=%s AND request_key=%s", (actor, key),
     ).fetchone()
     return existing, False
+
+
+def enqueue_retrain(conn, dataset_id, parameters, actor, identity_seq, supersedes_run_id):
+    """Correction-driven retraining jobs bypass the user idempotency key."""
+    return conn.execute(
+        f"""INSERT INTO runs(id,dataset_id,parameters,created_by,identity_seq,supersedes_run_id)
+        VALUES (%s,%s,%s,%s,%s,%s) RETURNING {SUMMARY}""",
+        (uuid4(), dataset_id, Jsonb(parameters), actor, identity_seq, supersedes_run_id),
+    ).fetchone()
 
 
 def retrieve(conn, run_id, lock=False):
@@ -36,11 +47,18 @@ def latest(conn, state, limit, offset):
     return conn.execute(query + " ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s", (*args, limit, offset)).fetchall()
 
 
+def for_dataset(conn, dataset_id, lock=False):
+    suffix = " ORDER BY created_at,id FOR UPDATE" if lock else " ORDER BY created_at,id"
+    return conn.execute(f"SELECT * FROM runs WHERE dataset_id=%s{suffix}", (dataset_id,)).fetchall()
+
+
 def claim(conn):
+    # governance_state='held' 的运行必须等更正后的重训，不得被领取执行。
     job = conn.execute(
         """WITH candidate AS (
             SELECT id FROM runs
-            WHERE state='queued' OR (state='running' AND lease_until<now() AND attempts<3)
+            WHERE governance_state='current'
+              AND (state='queued' OR (state='running' AND lease_until<now() AND attempts<3))
             ORDER BY created_at,id FOR UPDATE SKIP LOCKED LIMIT 1
         ) UPDATE runs r SET state='running', attempts=r.attempts+1, claim_token=%s,
             lease_until=now()+interval '3 minutes'
@@ -63,3 +81,15 @@ def finish(conn, run_id, claim_token, report, failure):
         lease_until=NULL, claim_token=NULL WHERE id=%s AND claim_token=%s AND state='running' RETURNING id""",
         (state, payload, failure, run_id, claim_token),
     ).fetchone()
+
+
+def mark_held(conn, run_ids):
+    if not run_ids:
+        return
+    conn.execute("UPDATE runs SET governance_state='held' WHERE id = ANY(%s)", (run_ids,))
+
+
+def mark_superseded(conn, run_ids):
+    if not run_ids:
+        return
+    conn.execute("UPDATE runs SET governance_state='superseded' WHERE id = ANY(%s)", (run_ids,))

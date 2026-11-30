@@ -5,7 +5,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from src.domain.contract import Parameters
-from src.enums import RunState
+from src.enums import GovernanceState, RunState
 
 
 class RunInput(BaseModel):
@@ -23,6 +23,9 @@ class RunItem(BaseModel):
     created_at: datetime
     finished_at: datetime | None
     failure: str | None
+    identity_seq: int
+    supersedes_run_id: UUID | None
+    governance_state: GovernanceState
 
 
 class RunDetail(RunItem):
